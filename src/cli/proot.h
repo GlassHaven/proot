@@ -69,6 +69,7 @@ static int handle_option_kill_on_exit(Tracee *tracee, const Cli *cli, const char
 static int handle_option_L(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_H(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_p(Tracee *tracee, const Cli *cli, const char *value);
+static int handle_option_net_policy(Tracee *tracee, const Cli *cli, const char *value);
 
 static int pre_initialize_bindings(Tracee *, const Cli *, size_t, char *const *, size_t);
 static int post_initialize_exe(Tracee *, const Cli *, size_t, char *const *, size_t);
@@ -278,6 +279,14 @@ Copyright (C) 2015 STMicroelectronics, licensed under GPL v2 or later.",
                 { .name = NULL, .separator = '\0', .value = NULL } },
           .handler = handle_option_p,
           .description = "Modify bindings to protected ports to use a higher port number.",
+          .detail = "",
+        },
+        { .class = "Extension options",
+          .arguments = {
+                { .name = "--net-policy", .separator = '=', .value = "spec" },
+                { .name = NULL, .separator = '\0', .value = NULL } },
+          .handler = handle_option_net_policy,
+          .description = "Enforce per-distro network egress policy and DNS port redirection.",
           .detail = "",
         },
         { .class = "Extension options",

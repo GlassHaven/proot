@@ -83,6 +83,7 @@ OBJECTS += \
 	extension/hidden_files/hidden_files.o \
 	extension/mountinfo/mountinfo.o \
 	extension/port_switch/port_switch.o \
+	extension/net_policy/net_policy.o \
 	extension/sysvipc/sysvipc.o \
 	extension/sysvipc/sysvipc_msg.o \
 	extension/sysvipc/sysvipc_sem.o \

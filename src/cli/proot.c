@@ -337,6 +337,14 @@ static int handle_option_p(Tracee *tracee, const Cli *cli UNUSED, const char *va
         return 0;
 }
 
+static int handle_option_net_policy(Tracee *tracee, const Cli *cli UNUSED, const char *value)
+{
+	void *extension = get_extension(tracee, net_policy_callback);
+	if (extension != NULL)
+		TALLOC_FREE(extension);
+	return initialize_extension(tracee, net_policy_callback, value);
+}
+
 /**
  * Initialize @tracee->qemu.
  */
