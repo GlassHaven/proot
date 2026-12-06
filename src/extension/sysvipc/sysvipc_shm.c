@@ -395,6 +395,21 @@ int sysvipc_shmat(Tracee *tracee, struct SysVIpcConfig *config)
 		}
 	}
 
+	word_t req_addr = peek_reg(tracee, CURRENT, SYSARG_2);
+	int req_flg = (int) peek_reg(tracee, CURRENT, SYSARG_3);
+	size_t shmat_page_size = sysconf(_SC_PAGESIZE);
+	if (req_addr != 0) {
+		if (req_flg & SYSVIPC_SHM_RND) {
+			req_addr &= ~((word_t) shmat_page_size - 1);
+		} else if ((req_addr & (shmat_page_size - 1)) != 0) {
+			return -EINVAL;
+		}
+	} else if (req_flg & SYSVIPC_SHM_REMAP) {
+		return -EINVAL;
+	}
+
+	config->shmat_addr = req_addr;
+	config->shmat_flg = req_flg;
 	config->waiting_object_index = shm_index;
 
 	// Register mapping for process (to prevent IPC_RMID concurrent to shmat)
@@ -512,7 +527,23 @@ int sysvipc_shmat_chain(Tracee *tracee, struct SysVIpcConfig *config)
 		word_t mmap_sysnum = detranslate_sysnum(get_abi(tracee), PR_mmap2) != SYSCALL_AVOIDER
 			? PR_mmap2
 			: PR_mmap;
-		register_chained_syscall(tracee, mmap_sysnum, 0, map_size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+		int mmap_prot = (config->shmat_flg & SYSVIPC_SHM_RDONLY) ? PROT_READ : (PROT_READ | PROT_WRITE);
+		if (config->shmat_flg & SYSVIPC_SHM_EXEC) {
+			mmap_prot |= PROT_EXEC;
+		}
+		int mmap_flags = MAP_SHARED;
+		if (config->shmat_addr != 0) {
+			if (config->shmat_flg & SYSVIPC_SHM_REMAP) {
+				mmap_flags |= MAP_FIXED;
+			} else {
+#ifdef MAP_FIXED_NOREPLACE
+				mmap_flags |= MAP_FIXED_NOREPLACE;
+#else
+				mmap_flags |= MAP_FIXED;
+#endif
+			}
+		}
+		register_chained_syscall(tracee, mmap_sysnum, config->shmat_addr, map_size, mmap_prot, mmap_flags, fd, 0);
 		config->chain_state = CSTATE_SHMAT_MMAP;
 
 		return 1;
@@ -520,8 +551,19 @@ int sysvipc_shmat_chain(Tracee *tracee, struct SysVIpcConfig *config)
 	case CSTATE_SHMAT_MMAP:
 	{
 		word_t addr = peek_reg(tracee, CURRENT, SYSARG_RESULT);
+		long saddr = is_32on64_mode(tracee) ? (long) (int32_t) addr : (long) addr;
 
 		struct SysVIpcSharedMemMap *mapping = sysvipc_shm_find_pending_mapping(config->process, config->ipc_namespace, config->waiting_object_index);
+		if (saddr < 0 && saddr > -4096) {
+			word_t err = (saddr == -EEXIST) ? (word_t) -EINVAL : addr;
+			talloc_free(mapping);
+			register_chained_syscall(tracee, PR_close, config->shmat_mem_fd, 0, 0, 0, 0, 0);
+			register_chained_syscall(tracee, PR_close, config->shmat_socket_fd, 0, 0, 0, 0, 0);
+			force_chain_final_result(tracee, err);
+			config->chain_state = CSTATE_NOT_CHAINED;
+			sysvipc_shm_wake_pending_shmat();
+			return 1;
+		}
 		mapping->addr = addr;
 		mapping->size = peek_reg(tracee, CURRENT, SYSARG_2);
 

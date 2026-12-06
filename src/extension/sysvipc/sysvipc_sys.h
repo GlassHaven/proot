@@ -92,4 +92,10 @@ struct SysVIpcShmidDs
  * Matches glibc's __IPC_64  */
 #define SYSVIPC_IPC_64      0x100
 
+/* Flags for shmat() shmflg */
+#define SYSVIPC_SHM_RDONLY  010000
+#define SYSVIPC_SHM_RND     020000
+#define SYSVIPC_SHM_REMAP   040000
+#define SYSVIPC_SHM_EXEC    0100000
+
 #endif // SYSVIPC_SYS_H

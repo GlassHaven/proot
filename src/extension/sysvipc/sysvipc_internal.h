@@ -199,6 +199,8 @@ struct SysVIpcConfig {
 	word_t shmat_guest_buf;
 	int shmat_socket_fd;
 	int shmat_mem_fd;
+	word_t shmat_addr;
+	int shmat_flg;
 };
 
 /**
