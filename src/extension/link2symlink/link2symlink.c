@@ -48,6 +48,12 @@
 static int decrement_intermediate_count(Tracee *tracee, const char original[PATH_MAX],
 					const char intermediate_host[PATH_MAX]);
 static int l2s_content_to_host(Tracee *tracee, const char content[PATH_MAX], char host[PATH_MAX]);
+static int l2s_ref_content_to_host(Tracee *tracee, const char *referer_host,
+				   const char content[PATH_MAX], char host[PATH_MAX]);
+static bool is_cng_data_file(Tracee *tracee, const char *host_path);
+static int cng_read_marker_count(Tracee *tracee, const char *data_host,
+				 char marker_host_out[PATH_MAX]);
+static int cng_adjust_count(Tracee *tracee, const char *data_host, int delta);
 
 /**
  * Configuration of this extension, attached to each tracee.  It only
@@ -444,6 +450,48 @@ static int my_readlink(Tracee *tracee, const char symlink[PATH_MAX], char value[
 }
 
 /**
+ * If @path is a canonical absolute path into any "<dir>/.l2s/<PREFIX><leaf>"
+ * store, return "<PREFIX><leaf>"; otherwise NULL.  Used when PROOT_L2S_DIR is
+ * "/.l2s" so host-absolute store targets written via an un-canonicalized
+ * Android prefix (/data/user/0/... vs realpath /data/data/...) map cleanly
+ * onto this rootfs's canonical l2s directory.
+ */
+static const char *l2s_store_leaf(const char *path)
+{
+	const char *base;
+	const char *leaf;
+	const char *c;
+
+	if (path == NULL || path[0] != '/')
+		return NULL;
+
+	for (c = path + 1; *c != '\0'; ) {
+		const char *e = c;
+		while (*e != '\0' && *e != '/')
+			e++;
+		if (e == c
+		    || (e - c == 1 && c[0] == '.')
+		    || (e - c == 2 && c[0] == '.' && c[1] == '.'))
+			return NULL;
+		if (*e == '\0')
+			break;
+		c = e + 1;
+	}
+
+	base = strrchr(path, '/');
+	if (base == NULL || (size_t) (base - path) < 5)
+		return NULL;
+	if (strncmp(base - 5, "/.l2s/", 6) != 0)
+		return NULL;
+
+	leaf = base + 1;
+	if (strncmp(leaf, PREFIX, strlen(PREFIX)) != 0 || strchr(leaf, '/') != NULL)
+		return NULL;
+
+	return leaf;
+}
+
+/**
  * Resolve an l2s chain symlink's @content string to a host path in
  * @host.  Legacy and sibling chains store host-absolute content;
  * guest-content chains (PROOT_L2S_DIR given as a guest path) store
@@ -454,14 +502,28 @@ static int l2s_content_to_host(Tracee *tracee, const char content[PATH_MAX], cha
 {
 	struct stat st;
 
-	if (get_l2s_directory()
-	    && l2s_path_in(content, l2s_directory, l2s_directory_length)
-	    && strchr(content + l2s_directory_length + 1, '/') == NULL) {
+	if (get_l2s_directory()) {
 		const char *dir_host = l2s_host_directory(tracee);
 		if (dir_host != NULL) {
-			int n = snprintf(host, PATH_MAX, "%s/%s",
-					 dir_host, content + l2s_directory_length + 1);
-			return (n < 0 || n >= PATH_MAX) ? -ENAMETOOLONG : 0;
+			if (l2s_path_in(content, l2s_directory, l2s_directory_length)
+			    && strchr(content + l2s_directory_length + 1, '/') == NULL) {
+				int n = snprintf(host, PATH_MAX, "%s/%s",
+						 dir_host, content + l2s_directory_length + 1);
+				return (n < 0 || n >= PATH_MAX) ? -ENAMETOOLONG : 0;
+			}
+			if (strcmp(l2s_directory, "/.l2s") == 0) {
+				const char *leaf = l2s_store_leaf(content);
+				if (leaf != NULL) {
+					char cand[PATH_MAX];
+					int n = snprintf(cand, PATH_MAX, "%s/%s", dir_host, leaf);
+					if (n < 0 || n >= PATH_MAX)
+						return -ENAMETOOLONG;
+					if (l2s_lstat(tracee, cand, &st) == 0) {
+						strcpy(host, cand);
+						return 0;
+					}
+				}
+			}
 		}
 	}
 
@@ -471,6 +533,22 @@ static int l2s_content_to_host(Tracee *tracee, const char content[PATH_MAX], cha
 	}
 
 	return l2s_translate_guest_path(tracee, host, content, false);
+}
+
+static int l2s_ref_content_to_host(Tracee *tracee, const char *referer_host,
+				   const char content[PATH_MAX], char host[PATH_MAX])
+{
+	if (content[0] != '/' && referer_host != NULL && strchr(content, '/') == NULL) {
+		const char *slash = strrchr(referer_host, '/');
+		if (slash != NULL) {
+			size_t dlen = (size_t) (slash - referer_host);
+			int n = snprintf(host, PATH_MAX, "%.*s/%s",
+					 (int) (dlen == 0 ? 1 : dlen),
+					 dlen == 0 ? "/" : referer_host, content);
+			return (n < 0 || n >= PATH_MAX) ? -ENAMETOOLONG : 0;
+		}
+	}
+	return l2s_content_to_host(tracee, content, host);
 }
 
 /**
@@ -553,6 +631,212 @@ static int get_link_count(const char *path)
 static bool is_l2s_file(const char *path)
 {
 	return get_link_count(path) >= 0;
+}
+
+/**
+ * chroot-ng 1-hop store compatibility (#929):
+ *   backing file: "<dir>/.l2s.<ino>" (decimal inode, no leading zero, non-link)
+ *   count marker: "<dir>/.l2s.<ino>.<CCCC>" (regular 0-byte file beside it)
+ *   members:      symlinks pointing directly to the backing file.
+ */
+static bool parse_cng_data_basename(const char *base)
+{
+	const char *digits;
+	size_t len;
+	size_t i;
+
+	if (strncmp(base, PREFIX, strlen(PREFIX)) != 0)
+		return false;
+
+	digits = base + strlen(PREFIX);
+	len = strlen(digits);
+	if (len == 0 || len > 20)
+		return false;
+	if (len > 1 && digits[0] == '0')
+		return false;
+	for (i = 0; i < len; i++) {
+		if (!isdigit((unsigned char) digits[i]))
+			return false;
+	}
+	return true;
+}
+
+static bool parse_cng_marker_basename(const char *name, const char *data_base, int *count_out)
+{
+	size_t dlen = strlen(data_base);
+	const char *cnt;
+	size_t clen;
+	size_t i;
+	int count = 0;
+
+	if (strncmp(name, data_base, dlen) != 0 || name[dlen] != '.')
+		return false;
+
+	cnt = name + dlen + 1;
+	clen = strlen(cnt);
+	if (clen < 4 || clen > 9)
+		return false;
+	for (i = 0; i < clen; i++) {
+		if (!isdigit((unsigned char) cnt[i]))
+			return false;
+		count = count * 10 + (cnt[i] - '0');
+	}
+	if (count_out != NULL)
+		*count_out = count > 0 ? count : 1;
+	return true;
+}
+
+static bool is_cng_data_file(Tracee *tracee, const char *host_path)
+{
+	const char *base;
+	struct stat st;
+
+	base = strrchr(host_path, '/');
+	base = (base == NULL ? host_path : base + 1);
+	if (!parse_cng_data_basename(base))
+		return false;
+	if (l2s_lstat(tracee, host_path, &st) < 0)
+		return false;
+	return !S_ISLNK(st.st_mode) && !S_ISDIR(st.st_mode);
+}
+
+static bool is_l2s_backing_file(Tracee *tracee, const char *host_path)
+{
+	return is_l2s_file(host_path) || is_cng_data_file(tracee, host_path);
+}
+
+static int cng_read_marker_count(Tracee *tracee, const char *data_host,
+				 char marker_host_out[PATH_MAX])
+{
+	char dir_host[PATH_MAX];
+	const char *slash;
+	const char *data_base;
+	const char *entry_name;
+	int l2s_dfd = -1;
+	int scan_fd = -1;
+	DIR *dirp;
+	struct dirent *de;
+	int found_count = 1;
+
+	if (marker_host_out != NULL)
+		marker_host_out[0] = '\0';
+
+	slash = strrchr(data_host, '/');
+	if (slash == NULL)
+		return 1;
+	data_base = slash + 1;
+	if (slash == data_host) {
+		strcpy(dir_host, "/");
+	} else {
+		size_t dlen = (size_t) (slash - data_host);
+		if (dlen >= PATH_MAX)
+			return 1;
+		memcpy(dir_host, data_host, dlen);
+		dir_host[dlen] = '\0';
+	}
+
+	if (l2s_entry(tracee, data_host, &l2s_dfd, &entry_name) == 0 && l2s_dfd >= 0)
+		scan_fd = openat(l2s_dfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	else
+		scan_fd = open(dir_host, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (scan_fd < 0)
+		return 1;
+
+	dirp = fdopendir(scan_fd);
+	if (dirp == NULL) {
+		close(scan_fd);
+		return 1;
+	}
+
+	while ((de = readdir(dirp)) != NULL) {
+		int c = 0;
+		struct stat mst;
+		if (!parse_cng_marker_basename(de->d_name, data_base, &c))
+			continue;
+		if (fstatat(dirfd(dirp), de->d_name, &mst, AT_SYMLINK_NOFOLLOW) < 0
+		    || !S_ISREG(mst.st_mode))
+			continue;
+		found_count = c;
+		if (marker_host_out != NULL) {
+			int n = snprintf(marker_host_out, PATH_MAX, "%s/%s",
+					 strcmp(dir_host, "/") == 0 ? "" : dir_host,
+					 de->d_name);
+			if (n < 0 || n >= PATH_MAX)
+				marker_host_out[0] = '\0';
+		}
+		break;
+	}
+	closedir(dirp);
+	return found_count;
+}
+
+static int l2s_touch_marker(Tracee *tracee, const char *path)
+{
+	const char *name;
+	int dir_fd;
+	int fd;
+
+	if (l2s_entry(tracee, path, &dir_fd, &name) < 0)
+		return -1;
+
+	fd = (dir_fd < 0)
+		? open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600)
+		: openat(dir_fd, name, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return -1;
+	close(fd);
+	return 0;
+}
+
+static int cng_adjust_count(Tracee *tracee, const char *data_host, int delta)
+{
+	char old_marker[PATH_MAX];
+	char new_marker[PATH_MAX];
+	int count;
+	int n;
+
+	count = cng_read_marker_count(tracee, data_host, old_marker);
+	if (delta > 0) {
+		if (count >= MAX_LINK_COUNT)
+			return -EMLINK;
+		n = snprintf(new_marker, PATH_MAX, "%s.%04d", data_host, count + delta);
+		if (n < 0 || n >= PATH_MAX)
+			return -ENAMETOOLONG;
+		if (old_marker[0] != '\0' && l2s_rename(tracee, old_marker, new_marker) == 0)
+			return 0;
+		if (l2s_touch_marker(tracee, new_marker) < 0)
+			return host_errno();
+		return 0;
+	}
+
+	if (delta < 0) {
+		if (count <= 1) {
+			if (old_marker[0] != '\0')
+				(void) l2s_unlink(tracee, old_marker);
+			if (l2s_unlink(tracee, data_host) < 0)
+				return host_errno();
+			return notify_extensions(tracee, LINK2SYMLINK_UNLINK,
+						 (intptr_t) data_host, 0);
+		}
+		n = snprintf(new_marker, PATH_MAX, "%s.%04d", data_host, count + delta);
+		if (n < 0 || n >= PATH_MAX)
+			return -ENAMETOOLONG;
+		if (old_marker[0] != '\0' && l2s_rename(tracee, old_marker, new_marker) == 0)
+			return 0;
+		if (l2s_touch_marker(tracee, new_marker) < 0)
+			return host_errno();
+	}
+	return 0;
+}
+
+static int get_backing_link_count(Tracee *tracee, const char *host_path)
+{
+	int c = get_link_count(host_path);
+	if (c >= 0)
+		return c;
+	if (is_cng_data_file(tracee, host_path))
+		return cng_read_marker_count(tracee, host_path, NULL);
+	return -1;
 }
 
 /**
@@ -640,9 +924,14 @@ static int resolve_faked_hard_link(Tracee *tracee, const char link[PATH_MAX], ch
 	if (status < 0)
 		return status;
 
-	status = l2s_content_to_host(tracee, intermediate, intermediate_host);
+	status = l2s_ref_content_to_host(tracee, link, intermediate, intermediate_host);
 	if (status < 0)
 		return status;
+
+	if (is_cng_data_file(tracee, intermediate_host)) {
+		strcpy(final_host, intermediate_host);
+		return 0;
+	}
 
 	status = read_intermediate(tracee, intermediate_host, final);
 	if (status < 0)
@@ -793,7 +1082,7 @@ static void readlink_proc_fd(Tracee *tracee, struct readlink_proc_fd_state *stat
 
 	/* Only files that live in the l2s directory are reported by the
 	 * kernel under a name no tracee ever used.  */
-	if (!is_l2s_file(state->host_path))
+	if (!is_l2s_backing_file(tracee, state->host_path))
 		return;
 
 	/* Descriptor numbers get reused and links get removed: the name
@@ -809,22 +1098,41 @@ static void readlink_proc_fd(Tracee *tracee, struct readlink_proc_fd_state *stat
 /**
  * Remember @link -- a host path whose content is @referee -- if it is
  * a faked hard link, that is, if it points to the intermediate of a
- * file of the l2s directory.  The canonicalization of a single path
- * can dereference several links before it reaches such a file:
- * ordinary symbolic links first -- "/usr/bin/uname" ->
- * "../lib/cargo/bin/coreutils/uname" on Ubuntu -- then the faked hard
- * link itself, then its intermediate.  The name to report is the one
- * of the faked hard link, just like the kernel reports the name of the
- * real hard link a path leads to, whatever symbolic links were
- * followed before.
+ * file of the l2s directory (or directly to a chroot-ng backing file).
+ * The canonicalization of a single path can dereference several links
+ * before it reaches such a file: ordinary symbolic links first --
+ * "/usr/bin/uname" -> "../lib/cargo/bin/coreutils/uname" on Ubuntu --
+ * then the faked hard link itself, then its intermediate.  The name to
+ * report is the one of the faked hard link, just like the kernel
+ * reports the name of the real hard link a path leads to, whatever
+ * symbolic links were followed before.
  */
-static void remember_dereferenced_link(Extension *extension, const char *link, const char *referee)
+static void remember_dereferenced_link(Extension *extension, const char *link, char *referee)
 {
+	Tracee *tracee = TRACEE(extension);
 	Link2SymlinkConfig *config;
 	const char *link_name;
 	const char *name;
 	size_t length;
 	size_t i;
+
+	/* When PROOT_L2S_DIR is "/.l2s", normalize host-absolute store targets
+	 * (such as /data/user/0/.../.l2s/.l2s.* on Android where realpath is
+	 * /data/data/...) into guest "/.l2s/<leaf>" before detranslate_path()
+	 * and canonicalize() inspect scratch_path (#929).  */
+	if (get_l2s_directory() && strcmp(l2s_directory, "/.l2s") == 0
+	    && strncmp(referee, "/.l2s/", 6) != 0) {
+		const char *leaf = l2s_store_leaf(referee);
+		const char *dir_host = (leaf != NULL ? l2s_host_directory(tracee) : NULL);
+		if (dir_host != NULL) {
+			char cand[PATH_MAX];
+			struct stat st;
+			int n = snprintf(cand, PATH_MAX, "%s/%s", dir_host, leaf);
+			if (n > 0 && n < PATH_MAX && l2s_lstat(tracee, cand, &st) == 0) {
+				snprintf(referee, PATH_MAX, "/.l2s/%s", leaf);
+			}
+		}
+	}
 
 	if (in_l2s_translate)
 		return;
@@ -870,7 +1178,7 @@ static const char *l2s_link_to_host_path(Extension *extension, const char host_p
 	Link2SymlinkConfig *config;
 	char final_host[PATH_MAX];
 
-	if (!is_l2s_file(host_path))
+	if (!is_l2s_backing_file(tracee, host_path))
 		return NULL;
 
 	config = get_config(extension, false);
@@ -999,9 +1307,35 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg, Reg link_target_sys
 			name++;
 
 		if (strncmp(name, PREFIX, strlen(PREFIX)) == 0) {
-			status = l2s_content_to_host(tracee, intermediate, intermediate_host);
+			status = l2s_ref_content_to_host(tracee, original, intermediate, intermediate_host);
 			if (status < 0)
 				return status;
+			if (is_cng_data_file(tracee, intermediate_host)) {
+				char target_content[PATH_MAX];
+				const char *dir_host = get_l2s_directory() ? l2s_host_directory(tracee) : NULL;
+				if (dir_host != NULL
+				    && l2s_path_in(intermediate_host, dir_host, l2s_dir_host_length)) {
+					snprintf(target_content, PATH_MAX, "%s/%s",
+						 l2s_directory,
+						 intermediate_host + l2s_dir_host_length + 1);
+				} else {
+					strcpy(target_content, intermediate_host);
+				}
+				status = read_path(tracee, newpath, peek_reg(tracee, CURRENT, link_target_sysarg));
+				if (status < 0)
+					return status;
+				status = cng_adjust_count(tracee, intermediate_host, 1);
+				if (status < 0)
+					return status;
+				if (symlink(target_content, newpath) < 0) {
+					status = host_errno();
+					(void) cng_adjust_count(tracee, intermediate_host, -1);
+					return status;
+				}
+				poke_reg(tracee, SYSARG_RESULT, 0);
+				set_sysnum(tracee, PR_void);
+				return 0;
+			}
 			first_link = 0;
 		} else {
 			/* An ordinary symbolic link used to be moved as a
@@ -1011,6 +1345,31 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg, Reg link_target_sys
 			 * absolute one, out of the guest rootfs.  */
 			return link_symbolic_link(tracee, intermediate, link_target_sysarg);
 		}
+	} else if (is_cng_data_file(tracee, original)) {
+		char target_content[PATH_MAX];
+		const char *dir_host = get_l2s_directory() ? l2s_host_directory(tracee) : NULL;
+		if (dir_host != NULL
+		    && l2s_path_in(original, dir_host, l2s_dir_host_length)) {
+			snprintf(target_content, PATH_MAX, "%s/%s",
+				 l2s_directory,
+				 original + l2s_dir_host_length + 1);
+		} else {
+			strcpy(target_content, original);
+		}
+		status = read_path(tracee, newpath, peek_reg(tracee, CURRENT, link_target_sysarg));
+		if (status < 0)
+			return status;
+		status = cng_adjust_count(tracee, original, 1);
+		if (status < 0)
+			return status;
+		if (symlink(target_content, newpath) < 0) {
+			status = host_errno();
+			(void) cng_adjust_count(tracee, original, -1);
+			return status;
+		}
+		poke_reg(tracee, SYSARG_RESULT, 0);
+		set_sysnum(tracee, PR_void);
+		return 0;
 	} else if (is_l2s_file(original)
 		   && find_intermediate(tracee, original, intermediate, intermediate_host) == 0) {
 		/* linkat(AT_SYMLINK_FOLLOW) -- what ln(1) does on Termux
@@ -1225,6 +1584,9 @@ static int decrement_intermediate_count(Tracee *tracee, const char original[PATH
 	int status;
 	int link_count;
 
+	if (is_cng_data_file(tracee, intermediate_host))
+		return cng_adjust_count(tracee, intermediate_host, -1);
+
 	/* Read intermediate link - if this fails then
 	 * this link2symlink is broken and we silently
 	 * skip as we were removing it anyway.  */
@@ -1351,9 +1713,18 @@ static int prepare_rename(Extension *extension, Reg old_sysarg, Reg new_sysarg, 
 	if (size >= PATH_MAX)
 		return -ENAMETOOLONG;
 
-	if (read_faked_hard_link(tracee, old_path, old_intermediate) < 0
-	    || strcmp(old_intermediate, config->removed_intermediate) != 0)
+	if (read_faked_hard_link(tracee, old_path, old_intermediate) < 0)
 		return 0;
+
+	if (strcmp(old_intermediate, config->removed_intermediate) != 0) {
+		char old_host[PATH_MAX];
+		char removed_host[PATH_MAX];
+		if (l2s_ref_content_to_host(tracee, old_path, old_intermediate, old_host) < 0
+		    || l2s_ref_content_to_host(tracee, config->removed_link,
+					       config->removed_intermediate, removed_host) < 0
+		    || strcmp(old_host, removed_host) != 0)
+			return 0;
+	}
 
 	/* Both names are links to the same file -- or are the same
 	 * name -- in which case rename(2) does nothing.  The kernel
@@ -1387,7 +1758,7 @@ static int decrement_removed_link_count(Tracee *tracee, const char link[PATH_MAX
 	char *slash;
 	int status;
 
-	if (l2s_content_to_host(tracee, intermediate, intermediate_host) < 0) {
+	if (l2s_ref_content_to_host(tracee, link, intermediate, intermediate_host) < 0) {
 		VERBOSE(tracee, 1, "Skiping deref of broken link2symlink \"%s\" -> \"%s\"", link, intermediate);
 		return 0;
 	}
@@ -1737,17 +2108,21 @@ static int handle_sysexit_end(Extension *extension)
 		if (strncmp(name, PREFIX, strlen(PREFIX)) != 0)
 			return 0;
 
-		if (l2s_content_to_host(tracee, intermediate, intermediate_host) < 0)
+		if (l2s_ref_content_to_host(tracee, original, intermediate, intermediate_host) < 0)
 			return 0;
 
 		intermediate_proc:
+		if (is_cng_data_file(tracee, intermediate_host)) {
+			strcpy(final_host, intermediate_host);
+			goto final_proc;
+		}
 		if (read_intermediate(tracee, intermediate_host, final) < 0)
 			return 0;
 		if (l2s_content_to_host(tracee, final, final_host) < 0)
 			return 0;
 
 		final_proc:
-		link_count = get_link_count(final_host);
+		link_count = get_backing_link_count(tracee, final_host);
 		if (link_count < 0 || l2s_lstat(tracee, final_host, &finalStat) < 0)
 			return 0;
 
@@ -1813,14 +2188,14 @@ static int handle_sysexit_end(Extension *extension)
 	}
 }
 
-static void link2symlink_handle_statx(struct statx_syscall_state *state)
+static void link2symlink_handle_statx(Tracee *tracee, struct statx_syscall_state *state)
 {
 	int link_count;
 
 	if (!(state->statx_buf.stx_mask & STATX_NLINK))
 		return;
 
-	link_count = get_link_count(state->host_path);
+	link_count = get_backing_link_count(tracee, state->host_path);
 	if (link_count < 0)
 		return;
 
@@ -2226,7 +2601,7 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 	}
 
 	case SYMLINK_DEREFERENCED:
-		remember_dereferenced_link(extension, (const char *) data1, (const char *) data2);
+		remember_dereferenced_link(extension, (const char *) data1, (char *) data2);
 		return 0;
 
 	case TRANSLATED_PATH:
@@ -2234,7 +2609,7 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 		return 0;
 
 	case STATX_SYSCALL:
-		link2symlink_handle_statx((struct statx_syscall_state *) data1);
+		link2symlink_handle_statx(TRACEE(extension), (struct statx_syscall_state *) data1);
 		return 0;
 
 	case READLINK_PROC_FD:
